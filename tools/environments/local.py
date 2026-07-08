@@ -1054,10 +1054,12 @@ class LocalEnvironment(BaseEnvironment):
             **_popen_kwargs,
         )
         if not _IS_WINDOWS:
-            try:
-                proc._hermes_pgid = os.getpgid(proc.pid)
-            except ProcessLookupError:
-                pass
+            # On OpenBSD, os.getpgid(child_pid) can raise EPERM after
+            # start_new_session=True because the child is now in a different
+            # session. Since start_new_session makes the child a process-group
+            # leader, its pgid is its pid; cache that directly for later
+            # killpg cleanup instead of querying getpgid.
+            proc._hermes_pgid = proc.pid
 
         if stdin_data is not None:
             _pipe_stdin(proc, stdin_data)
@@ -1109,12 +1111,19 @@ class LocalEnvironment(BaseEnvironment):
                 except (subprocess.TimeoutExpired, OSError):
                     pass
             else:
-                try:
-                    pgid = os.getpgid(proc.pid)
-                except ProcessLookupError:
-                    pgid = getattr(proc, "_hermes_pgid", None)
-                    if pgid is None:
-                        raise
+                pgid = getattr(proc, "_hermes_pgid", None)
+                if pgid is None:
+                    try:
+                        pgid = os.getpgid(proc.pid)
+                    except PermissionError:
+                        # OpenBSD may deny getpgid across sessions. With
+                        # start_new_session=True the wrapper is the process
+                        # group leader, so pid == pgid.
+                        pgid = proc.pid
+                    except ProcessLookupError:
+                        pgid = getattr(proc, "_hermes_pgid", None)
+                        if pgid is None:
+                            raise
 
                 try:
                     os.killpg(pgid, signal.SIGTERM)  # windows-footgun: ok — POSIX process-group SIGTERM (guarded by _IS_WINDOWS above)
